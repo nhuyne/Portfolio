@@ -486,8 +486,8 @@
     const frame = el("div", "thumb");
     const player = inlinePlayer(frame, item, format, { onSelect, canPreview });
     const caption = el("p", "card-caption", item.title || item.category || "Video");
-    node.append(frame, caption);
-    return { node, player };
+    node.append(frame);
+    return { node, player, caption };
   }
   class Carousel {
     constructor(root, items, format) {
@@ -516,7 +516,11 @@
       this.cards = this.items.map((item, index) =>
         card(item, index, format, () => this.select(index), () => this.index === index),
       );
+      const captions = el("div", "carousel-captions");
+      captions.setAttribute("aria-hidden", "true");
+      captions.append(...this.cards.map(({ caption }) => caption));
       this.track.append(...this.cards.map(({ node }) => node));
+      this.track.after(captions);
       this.viewport.tabIndex = -1;
       this.measure();
       this.select(0);
@@ -577,11 +581,12 @@
       const count = this.cards.length;
       const fadeAtWrap = count > 2 && count < 6;
       const limit = fadeAtWrap ? count / 2 : 3;
-      for (const [index, { node }] of this.cards.entries()) {
+      for (const [index, { node, caption }] of this.cards.entries()) {
         const offset = this.distance(index, position);
         const distance = Math.abs(offset);
         const outside = distance >= limit;
         node.classList.toggle("is-outside", outside);
+        if (caption.hidden !== outside) caption.hidden = outside;
         if (outside) continue;
 
         const edge = Math.floor(distance);
@@ -605,9 +610,9 @@
       if (this.index >= 0) stopPlayback();
       this.index = index;
 
-      for (const [i, { node, player }] of this.cards.entries()) {
+      for (const [i, { node, player, caption }] of this.cards.entries()) {
         const offset = this.distance(i, index);
-        node.dataset.slot = String(offset);
+        node.dataset.slot = caption.dataset.slot = String(offset);
         node.inert = Math.abs(offset) > 2;
         player.hit.tabIndex = offset === 0 ? 0 : -1;
         player.prepareThumbnail(Math.abs(offset));
