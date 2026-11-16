@@ -1,5 +1,13 @@
 (() => {
   "use strict";
+  const themeKey = "evans-theme";
+  const page = document.documentElement;
+  try {
+    if (localStorage.getItem(themeKey) === "light") page.dataset.theme = "light";
+  } catch {
+    // The button still works when browser storage is unavailable.
+  }
+
   const data = window.EVANS_CONTENT || {},
     reduced = matchMedia("(prefers-reduced-motion: reduce)"),
     fine = matchMedia("(hover: hover) and (pointer: fine)");
@@ -57,6 +65,36 @@
     if (text !== undefined) n.textContent = text;
     return n;
   }
+  function setupTheme() {
+    const nav = document.querySelector(".header nav");
+    if (!nav) return;
+    const toggle = el("button", "theme-toggle");
+    const label = el("span");
+    toggle.type = "button";
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-label", "Chế độ sáng");
+    toggle.append(icon("bulb"), label);
+    label.setAttribute("aria-hidden", "true");
+    nav.insertBefore(toggle, nav.querySelector('a[href="#lien-he"]'));
+
+    function updateToggle() {
+      const light = page.dataset.theme === "light";
+      toggle.setAttribute("aria-checked", String(light));
+      toggle.title = light ? "Tắt đèn" : "Bật đèn";
+      label.textContent = toggle.title;
+      document.querySelector('meta[name="theme-color"]')
+        ?.setAttribute("content", getComputedStyle(page).getPropertyValue("--bg").trim());
+    }
+
+    toggle.addEventListener("click", () => {
+      page.dataset.theme = page.dataset.theme === "light" ? "dark" : "light";
+      updateToggle();
+      try {
+        localStorage.setItem(themeKey, page.dataset.theme);
+      } catch {}
+    });
+    updateToggle();
+  }
   function url(value) {
     if (typeof value !== "string" || !value.trim()) return "";
     try {
@@ -78,6 +116,19 @@
   function stopPlayback() {
     activePlayer?.stop();
   }
+  const thumbnailQueue = [];
+  let loadingThumbnails = 0;
+  function loadThumbnails() {
+    thumbnailQueue.sort((a, b) => a.priority - b.priority);
+    while (loadingThumbnails < 3 && thumbnailQueue.length) {
+      const { load } = thumbnailQueue.shift();
+      loadingThumbnails++;
+      load().finally(() => {
+        loadingThumbnails--;
+        loadThumbnails();
+      });
+    }
+  }
   const players = new WeakMap();
   const playerObserver =
     "IntersectionObserver" in window
@@ -85,8 +136,11 @@
           (entries) => {
             for (const entry of entries) {
               const player = players.get(entry.target);
-              if (entry.intersectionRatio >= 0.12) player.load();
-              else if (player === activePlayer && !player.expanded())
+              if (
+                entry.intersectionRatio < 0.12 &&
+                player === activePlayer &&
+                !player.expanded()
+              )
                 player.stop();
             }
           },
@@ -94,17 +148,18 @@
         )
       : null;
 
-  function inlinePlayer(frame, item, format, clone = false) {
+  function inlinePlayer(frame, item, format, { onSelect, canPreview = () => true } = {}) {
     const title = item.title || item.category || "Video";
     const filename = `${item.id || "video"}.mp4`;
     const src = url(item.src);
+    const isIntro = item.id === "intro";
     frame.classList.add("inline-player");
     frame.dataset.videoId = item.id || "";
     const video = el("video", "inline-video");
     video.defaultMuted = true;
     video.muted = true;
     video.playsInline = true;
-    video.preload = "metadata";
+    video.preload = "none";
     video.disablePictureInPicture = true;
     video.tabIndex = -1;
     video.setAttribute("aria-label", title);
@@ -118,12 +173,15 @@
     );
     const hit = el("button", "inline-hit");
     hit.type = "button";
+    hit.setAttribute("aria-label", `Phát từ đầu có tiếng · ${title}`);
+    hit.title = "Phát từ đầu có tiếng";
     const play = el("span", "play-button");
     play.append(icon("play"));
-    const sound = el("span", "inline-sound");
-    sound.setAttribute("aria-hidden", "true");
-    hit.append(play, sound);
+    hit.append(play);
 
+    const volumeButton = el("button", "inline-control inline-volume");
+    volumeButton.type = "button";
+    volumeButton.hidden = true;
     const controls = el("div", "inline-controls");
     const pauseButton = el("button", "inline-control");
     pauseButton.type = "button";
@@ -137,36 +195,128 @@
     fullscreenButton.title = "Toàn màn hình";
     fullscreenButton.append(icon("fullscreen"));
     controls.append(pauseButton, fullscreenButton);
-    if (clone) {
-      for (const button of [hit, pauseButton, fullscreenButton])
-        button.tabIndex = -1;
-    }
     const progress = el("span", "inline-progress");
     const bar = el("span");
     progress.append(bar);
     progress.setAttribute("aria-hidden", "true");
-    frame.append(placeholder, video);
-    const posterSrc = url(item.poster);
-    if (posterSrc) {
-      const image = el("img", "inline-poster");
-      image.alt = "";
-      image.loading = "lazy";
-      image.addEventListener("load", () => frame.classList.add("has-poster"));
-      image.addEventListener("error", () => image.remove(), { once: true });
-      image.src = posterSrc;
-      frame.append(image);
-    }
-    frame.append(hit, controls, progress);
+    const loadingHint = el("span", "inline-loading", "Đang tải video…");
+    loadingHint.setAttribute("role", "status");
+    loadingHint.hidden = true;
+    frame.append(placeholder, video, hit, volumeButton, controls, progress, loadingHint);
 
     let timer = 0,
       attempt = 0,
+      hoverArmed = true,
       previewing = false,
       expanding = false,
-      unavailable = false;
-    const player = { load, stop, expanded };
+      unavailable = false,
+      posterSrc = url(item.poster),
+      thumbnailJob = null,
+      thumbnailReady = false,
+      finishThumbnail = null;
+    const player = {
+      stop,
+      expanded,
+      prepareThumbnail,
+      hit,
+      isManualPlayback: () => !previewing && !video.paused,
+    };
 
-    function load() {
-      if (!unavailable && !video.hasAttribute("src")) video.src = src;
+    function attachSource() {
+      if (video.hasAttribute("src")) return;
+      video.preload = "auto";
+      video.src = src;
+    }
+    function releaseSource() {
+      if (video.hasAttribute("src")) {
+        video.removeAttribute("src");
+        video.load();
+        frame.classList.remove("has-frame");
+        bar.style.transform = "scaleX(0)";
+      }
+      finishThumbnail?.();
+    }
+    function prepareThumbnail(priority) {
+      if (thumbnailReady || unavailable || frame.classList.contains("has-frame")) return;
+      if (posterSrc) {
+        const image = el("img", "inline-poster");
+        image.alt = "";
+        image.decoding = "async";
+        image.fetchPriority = isIntro ? "high" : "low";
+        image.addEventListener("load", () => frame.classList.add("has-poster"), {
+          once: true,
+        });
+        image.addEventListener("error", () => {
+          image.remove();
+          posterSrc = "";
+          thumbnailReady = false;
+          prepareThumbnail(priority);
+        }, { once: true });
+        thumbnailReady = true;
+        frame.insertBefore(image, hit);
+        image.src = posterSrc;
+        return;
+      }
+      if (thumbnailJob) {
+        thumbnailJob.priority = Math.min(thumbnailJob.priority, priority);
+        return;
+      }
+      thumbnailJob = {
+        priority,
+        load: () => new Promise((resolve) => {
+          if (thumbnailReady || unavailable) {
+            thumbnailJob = null;
+            resolve();
+            return;
+          }
+          const timeout = setTimeout(() => {
+            if (activePlayer === player) finishThumbnail?.();
+            else releaseSource();
+          }, 10000);
+          finishThumbnail = () => {
+            clearTimeout(timeout);
+            thumbnailJob = null;
+            finishThumbnail = null;
+            resolve();
+          };
+          if (video.readyState >= video.HAVE_CURRENT_DATA) showFirstFrame();
+          else attachSource();
+        }),
+      };
+      thumbnailQueue.push(thumbnailJob);
+      queueMicrotask(loadThumbnails);
+    }
+    function saveThumbnail() {
+      if (thumbnailReady) return true;
+      const { videoWidth, videoHeight } = video;
+      if (!videoWidth || !videoHeight) return false;
+
+      const canvas = el("canvas", "inline-poster");
+      const limit = isIntro ? 640 : 480;
+      const scale = Math.min(1, limit / Math.max(videoWidth, videoHeight));
+      canvas.width = Math.max(1, Math.round(videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(videoHeight * scale));
+      const context = canvas.getContext("2d", { alpha: false });
+      if (!context) return false;
+      try {
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+      } catch {
+        return false;
+      }
+      canvas.setAttribute("aria-hidden", "true");
+      frame.insertBefore(canvas, hit);
+      frame.classList.add("has-poster");
+      thumbnailReady = true;
+      return true;
+    }
+    function showFirstFrame() {
+      const saved = saveThumbnail();
+      if (activePlayer === player || !saved) {
+        frame.classList.add("has-frame");
+        finishThumbnail?.();
+      } else {
+        releaseSource();
+      }
     }
     function expanded() {
       return (
@@ -176,48 +326,62 @@
       );
     }
     function updateSound() {
-      const action = video.paused
-        ? "Phát có tiếng"
-        : video.muted
-          ? "Bật tiếng"
-          : "Tắt tiếng";
-      hit.setAttribute("aria-label", `${action} · ${title}`);
-      hit.title = action;
-      sound.replaceChildren(
-        icon(video.muted ? "muted" : "volume"),
-        el("span", "", action),
-      );
+      const action = video.muted ? "Bật tiếng" : "Tắt tiếng";
+      volumeButton.setAttribute("aria-label", `${action} · ${title}`);
+      volumeButton.title = action;
+      volumeButton.replaceChildren(icon(video.muted ? "muted" : "volume"));
     }
-    function stop() {
+    function updateLoading(loading) {
+      loadingHint.hidden = !loading;
+      frame.classList.toggle("is-buffering", loading);
+    }
+    function stop(unload = true) {
       clearTimeout(timer);
       attempt++;
       previewing = false;
       video.pause();
+      if (unload) releaseSource();
       video.muted = true;
       frame.classList.remove("is-playing");
       pauseButton.hidden = true;
-      if (activePlayer === player) activePlayer = null;
+      volumeButton.hidden = true;
+      if (unload && activePlayer === player) activePlayer = null;
+      updateLoading(false);
       updateSound();
     }
-    function playVideo(withSound, isPreview) {
+    function playVideo(withSound, isPreview, restart = false) {
       clearTimeout(timer);
       if (unavailable || dialog.open || document.hidden) return;
+      if (
+        isPreview &&
+        (!canPreview() || !frame.matches(":hover") ||
+          frame.closest(".is-dragging") || activePlayer?.isManualPlayback())
+      ) return;
       if (activePlayer !== player) stopPlayback();
       activePlayer = player;
+      hoverArmed = false;
       previewing = isPreview;
-      video.loop = isPreview || item.id === "intro";
+      video.loop = isPreview || isIntro;
       video.muted = !withSound;
-      load();
+      attachSource();
+      if (restart && video.currentTime !== 0) {
+        video.currentTime = 0;
+        bar.style.transform = "scaleX(0)";
+      }
+      updateLoading(!isPreview && video.readyState < video.HAVE_FUTURE_DATA);
       const current = ++attempt;
       video.play().catch(() => {
-        if (current === attempt) stop();
+        if (current !== attempt) return;
+        if (video.error) showUnavailable();
+        else stop();
       });
       updateSound();
     }
     async function fullscreen() {
       if (unavailable) return;
+      onSelect?.();
       expanding = true;
-      playVideo(video.paused || !video.muted, false);
+      playVideo(video.paused || previewing || !video.muted, false, previewing);
       video.controls = true;
       try {
         if (document.fullscreenEnabled && video.requestFullscreen) {
@@ -249,38 +413,60 @@
       fullscreenButton.disabled = true;
     }
 
-    frame.addEventListener("pointerenter", (event) => {
-      if (!fine.matches || reduced.matches || event.pointerType === "touch")
-        return;
-      clearTimeout(timer);
-      if (video.paused) timer = setTimeout(() => playVideo(false, true), 220);
+    frame.addEventListener("pointermove", (event) => {
+      if (
+        !hoverArmed || unavailable || !video.paused || !canPreview() ||
+        !fine.matches || reduced.matches || event.pointerType === "touch" ||
+        event.buttons || navigator.connection?.saveData
+      ) return;
+      hoverArmed = false;
+      timer = setTimeout(() => playVideo(false, true), 400);
     });
     frame.addEventListener("pointerleave", () => {
       clearTimeout(timer);
+      hoverArmed = true;
       if (previewing && !expanded()) stop();
     });
-    hit.addEventListener("click", () =>
-      playVideo(video.paused || video.muted, false),
-    );
+    hit.addEventListener("click", () => {
+      onSelect?.();
+      playVideo(true, false, true);
+    });
+    volumeButton.addEventListener("click", () => {
+      if (previewing) playVideo(true, false, true);
+      else video.muted = !video.muted;
+    });
     pauseButton.addEventListener("click", () => {
-      stop();
+      stop(false);
       hit.focus({ preventScroll: true });
     });
     fullscreenButton.addEventListener("click", fullscreen);
-    video.addEventListener("loadeddata", () => frame.classList.add("has-frame"));
+    video.addEventListener("loadeddata", showFirstFrame);
+    video.addEventListener("waiting", () => {
+      if (!previewing && activePlayer === player && !video.paused)
+        updateLoading(true);
+    });
+    video.addEventListener("canplay", () => updateLoading(false));
     video.addEventListener("playing", () => {
       frame.classList.add("has-frame", "is-playing");
       pauseButton.hidden = false;
+      volumeButton.hidden = false;
+      updateLoading(false);
       updateSound();
     });
     video.addEventListener("pause", () => {
       frame.classList.remove("is-playing");
       pauseButton.hidden = true;
+      volumeButton.hidden = true;
+      updateLoading(false);
       updateSound();
     });
     video.addEventListener("volumechange", updateSound);
-    video.addEventListener("ended", stop);
-    video.addEventListener("error", showUnavailable);
+    video.addEventListener("ended", () => stop());
+    video.addEventListener("error", () => {
+      if (!video.hasAttribute("src")) return;
+      if (activePlayer === player) showUnavailable();
+      else releaseSource();
+    });
     video.addEventListener("timeupdate", () => {
       bar.style.transform = `scaleX(${video.duration ? video.currentTime / video.duration : 0})`;
     });
@@ -292,204 +478,265 @@
     if (!src) showUnavailable();
     players.set(frame, player);
     playerObserver?.observe(frame);
+    return player;
   }
-  function card(item, index, format, clone) {
-    const b = el("div", "video-card");
-    b.dataset.itemId = item.id || String(index);
-    b.dataset.index = index;
-    if (clone) {
-      b.dataset.clone = "true";
-      b.setAttribute("aria-hidden", "true");
-    }
+  function card(item, index, format, onSelect, canPreview) {
+    const node = el("div", "video-card");
+    node.dataset.itemId = item.id || String(index);
     const frame = el("div", "thumb");
-    inlinePlayer(frame, item, format, clone);
-    const caption = el(
-      "p",
-      "card-caption",
-      item.title || item.category || "Video",
-    );
-    b.append(frame, caption);
-    return b;
+    const player = inlinePlayer(frame, item, format, { onSelect, canPreview });
+    const caption = el("p", "card-caption", item.title || item.category || "Video");
+    node.append(frame, caption);
+    return { node, player };
   }
   class Carousel {
     constructor(root, items, format) {
-      this.root = root;
-      this.v = root.querySelector(".carousel-viewport");
+      this.viewport = root.querySelector(".carousel-viewport");
       this.track = root.querySelector(".carousel-track");
+      this.announcement = root.querySelector(".carousel-announcement");
       this.items = (Array.isArray(items) ? items : []).filter(Boolean);
-      this.format = format;
-      this.count = format === "portrait" ? 4 : 2;
-      this.loop = this.items.length > this.count;
-      this.buffer = this.loop ? Math.min(this.items.length, this.count + 2) : 0;
-      this.index = 0;
-      this.target = null;
+      this.index = -1;
+      this.position = 0;
+      this.target = 0;
+      this.motionFrame = 0;
       this.drag = null;
-      this.suppress = 0;
-      this.timer = 0;
-      root.dataset.loop = String(this.loop);
+      this.dragFrame = 0;
+      this.suppressClickUntil = 0;
+      this.wheelDelta = 0;
+      this.wheelTimer = 0;
+
+      root.dataset.loop = String(this.items.length > 1);
       if (!this.items.length) {
-        this.v.replaceChildren(
+        this.viewport.replaceChildren(
           el("p", "gallery-empty", "Tác phẩm sẽ được cập nhật tại đây."),
         );
         return;
       }
-      const n = this.items.length;
-      for (let i = -this.buffer; i < n + this.buffer; i++) {
-        const j = ((i % n) + n) % n;
-        this.track.append(
-          card(this.items[j], j, format, i < 0 || i >= n),
-        );
-      }
-      root
-        .querySelector(".carousel-prev")
-        .addEventListener("click", () => this.move(-1));
-      root
-        .querySelector(".carousel-next")
-        .addEventListener("click", () => this.move(1));
-      this.v.addEventListener(
-        "scroll",
-        () => {
-          clearTimeout(this.timer);
-          if (this.step)
-            this.index =
-              ((Math.round((this.v.scrollLeft - this.start) / this.step) % n) +
-                n) %
-              n;
-          this.timer = setTimeout(() => this.settle(), 170);
-        },
-        { passive: true },
+
+      this.cards = this.items.map((item, index) =>
+        card(item, index, format, () => this.select(index), () => this.index === index),
       );
-      this.v.addEventListener("scrollend", () => this.settle());
-      this.v.addEventListener("pointerdown", (e) => {
-        if (
-          e.button !== 0 ||
-          e.pointerType === "touch" ||
-          e.target.closest(".inline-controls")
-        ) return;
-        this.drag = {
-          id: e.pointerId,
-          x: e.clientX,
-          left: this.v.scrollLeft,
-          moved: false,
-        };
-        this.target = null;
+      this.track.append(...this.cards.map(({ node }) => node));
+      this.viewport.tabIndex = -1;
+      this.measure();
+      this.select(0);
+      if ("ResizeObserver" in window) {
+        new ResizeObserver(() => this.measure()).observe(this.track);
+      } else {
+        window.addEventListener("resize", () => this.measure());
+      }
+      if (this.items.length < 2) return;
+
+      root.querySelector(".carousel-prev").addEventListener("click", () => this.move(-1));
+      root.querySelector(".carousel-next").addEventListener("click", () => this.move(1));
+      this.viewport.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        event.preventDefault();
+        this.move(event.key === "ArrowRight" ? 1 : -1);
       });
-      this.v.addEventListener("pointermove", (e) => {
-        const d = this.drag;
-        if (!d || e.pointerId !== d.id) return;
-        const x = e.clientX - d.x;
-        if (!d.moved && Math.abs(x) > 6) {
-          d.moved = true;
-          this.v.classList.add("is-dragging");
-          this.v.setPointerCapture(e.pointerId);
-          stopPlayback();
-        }
-        if (d.moved) {
-          e.preventDefault();
-          this.v.scrollLeft = d.left - x;
-        }
+      this.viewport.addEventListener("wheel", (event) => this.onWheel(event), { passive: false });
+      this.viewport.addEventListener("pointerdown", (event) => this.startDrag(event));
+      this.viewport.addEventListener("pointermove", (event) => this.moveDrag(event));
+      this.viewport.addEventListener("pointerup", (event) => this.endDrag(event));
+      this.viewport.addEventListener("pointercancel", (event) => this.endDrag(event, true));
+      this.viewport.addEventListener("lostpointercapture", (event) => this.endDrag(event, true));
+      this.viewport.addEventListener("pointerleave", () => {
+        if (!this.drag?.moved) this.drag = null;
       });
-      const end = (e) => {
-        const d = this.drag;
-        if (!d || e.pointerId !== d.id) return;
-        if (this.v.hasPointerCapture(e.pointerId))
-          this.v.releasePointerCapture(e.pointerId);
-        this.drag = null;
-        if (d.moved) {
-          this.suppress = performance.now() + 300;
-          this.v.classList.remove("is-dragging");
-          this.v.scrollTo({
-            left: Math.round(this.v.scrollLeft / this.step) * this.step,
-            behavior: reduced.matches ? "auto" : "smooth",
-          });
+      this.viewport.addEventListener("dragstart", (event) => event.preventDefault());
+      this.viewport.addEventListener("click", (event) => {
+        if (event.detail && performance.now() < this.suppressClickUntil) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+      }, true);
+    }
+    distance(index, center) {
+      const count = this.cards.length;
+      const offset = index - center;
+      if (count <= 2) return offset;
+      return offset - count * Math.floor((offset + count / 2) / count);
+    }
+    measure() {
+      const style = getComputedStyle(this.track);
+      const near = parseFloat(style.getPropertyValue("--near"));
+      const far = parseFloat(style.getPropertyValue("--far"));
+      const tilt = parseFloat(style.getPropertyValue("--tilt-angle"));
+      this.step = Math.max(1, this.cards[0].node.offsetWidth * near / 100);
+      // Each position describes X, Y, depth, rotation, scale and opacity.
+      this.poses = [
+        [0, 0, 0, 0, 1, 1],
+        [near, 5, -32, tilt, 0.89, 0.78],
+        [far, 10, -94, 26, 0.71, 0.50],
+        [far + 45, 15, -160, 32, 0.65, 0],
+      ];
+      this.render(this.position);
+    }
+    render(position) {
+      this.position = position;
+      const count = this.cards.length;
+      const fadeAtWrap = count > 2 && count < 6;
+      const limit = fadeAtWrap ? count / 2 : 3;
+      for (const [index, { node }] of this.cards.entries()) {
+        const offset = this.distance(index, position);
+        const distance = Math.abs(offset);
+        const outside = distance >= limit;
+        node.classList.toggle("is-outside", outside);
+        if (outside) continue;
+
+        const edge = Math.floor(distance);
+        const fraction = distance - edge;
+        const from = this.poses[edge];
+        const to = this.poses[edge + 1];
+        const [shift, drop, depth, tilt, scale, opacity] = from.map(
+          (value, i) => value + (to[i] - value) * fraction,
+        );
+        const side = Math.sign(offset);
+        const fade = fadeAtWrap ? Math.min(1, (limit - distance) * 4) : 1;
+        node.style.transform =
+          `translate3d(${side * shift}%, ${drop}px, ${depth}px) rotateY(${side * tilt}deg) scale(${scale})`;
+        node.style.opacity = opacity * fade;
+        node.style.zIndex = Math.round((3 - distance) * 100);
+      }
+    }
+    updateSelection(index) {
+      if (index === this.index) return;
+      const moveFocus = this.track.contains(document.activeElement);
+      if (this.index >= 0) stopPlayback();
+      this.index = index;
+
+      for (const [i, { node, player }] of this.cards.entries()) {
+        const offset = this.distance(i, index);
+        node.dataset.slot = String(offset);
+        node.inert = Math.abs(offset) > 2;
+        player.hit.tabIndex = offset === 0 ? 0 : -1;
+        player.prepareThumbnail(Math.abs(offset));
+      }
+
+      const { hit } = this.cards[index].player;
+      if (moveFocus) (hit.disabled ? this.viewport : hit).focus({ preventScroll: true });
+      const item = this.items[index];
+      const title = item.title || item.category || "Video";
+      this.announcement.textContent = `${index + 1}/${this.items.length} · ${title}`;
+    }
+    settle(target) {
+      const count = this.cards.length;
+      const index = ((target % count) + count) % count;
+      if (count <= 2) target = index;
+      this.updateSelection(index);
+      this.target = target;
+      cancelAnimationFrame(this.motionFrame);
+      const start = this.position;
+      const change = target - start;
+      if (!change || reduced.matches) {
+        this.motionFrame = 0;
+        this.target = index;
+        this.render(index);
+        return;
+      }
+
+      const started = performance.now();
+      const duration = Math.min(470, 200 + Math.abs(change) * 160);
+      const animate = (now) => {
+        const progress = Math.min(1, (now - started) / duration);
+        if (progress < 1) {
+          this.render(start + change * (1 - (1 - progress) ** 3));
+          this.motionFrame = requestAnimationFrame(animate);
+        } else {
+          this.motionFrame = 0;
+          this.target = index;
+          this.render(index);
         }
       };
-      this.v.addEventListener("pointerup", end);
-      this.v.addEventListener("pointercancel", end);
-      this.v.addEventListener("dragstart", (e) => e.preventDefault());
-      this.v.addEventListener(
-        "click",
-        (e) => {
-          if (performance.now() < this.suppress) {
-            e.preventDefault();
-            e.stopImmediatePropagation();
-          }
-        },
-        true,
-      );
-      this.v.addEventListener("keydown", (e) => {
-        if (["ArrowLeft", "ArrowRight"].includes(e.key)) {
-          e.preventDefault();
-          this.move(e.key === "ArrowRight" ? 1 : -1);
-        }
-      });
-      this.v.addEventListener("focusin", (e) => {
-        const c = e.target.closest(".video-card");
-        if (!c || c.dataset.clone) return;
-        const left = (this.buffer + Number(c.dataset.index)) * this.step,
-          right = left + c.getBoundingClientRect().width;
-        if (
-          left < this.v.scrollLeft - 1 ||
-          right > this.v.scrollLeft + this.v.clientWidth + 1
-        )
-          this.v.scrollTo({
-            left,
-            behavior: reduced.matches ? "auto" : "smooth",
-          });
-      });
-      new ResizeObserver(() => this.layout()).observe(this.v);
-      this.layout();
+      this.motionFrame = requestAnimationFrame(animate);
     }
-    layout() {
-      const c = this.track.querySelector(".video-card");
-      if (!c) return;
-      this.step =
-        c.getBoundingClientRect().width +
-        parseFloat(getComputedStyle(this.track).columnGap || 0);
-      this.start = this.buffer * this.step;
-      this.cycle = this.items.length * this.step;
-      this.jump(this.start + this.index * this.step);
-      this.target = null;
-    }
-    jump(left) {
-      const old = this.v.style.scrollSnapType;
-      this.v.style.scrollSnapType = "none";
-      this.v.scrollTo({ left, behavior: "instant" });
-      this.v.style.scrollSnapType = old;
+    select(index) {
+      if (this.index === index) return;
+      this.settle(Math.round(this.position + this.distance(index, this.position)));
     }
     move(direction) {
-      stopPlayback();
-      const current =
-        this.target === null
-          ? Math.round(this.v.scrollLeft / this.step) * this.step
-          : this.target;
-      let next = current + direction * this.step;
-      const max = this.v.scrollWidth - this.v.clientWidth;
-      if (this.loop && (next < this.step || next > max - this.step)) {
-        this.settle(true);
-        next =
-          Math.round(this.v.scrollLeft / this.step) * this.step +
-          direction * this.step;
-      }
-      if (!this.loop) next = Math.max(0, Math.min(next, max));
-      this.target = next;
-      this.v.scrollTo({
-        left: next,
-        behavior: reduced.matches ? "auto" : "smooth",
-      });
+      if (!this.drag?.moved) this.settle(this.target + direction);
     }
-    settle(force = false) {
-      if (this.drag && !force) return;
-      clearTimeout(this.timer);
-      if (this.loop) {
-        let left = this.v.scrollLeft;
-        while (left < this.start - 1) left += this.cycle;
-        while (left >= this.start + this.cycle - 1) left -= this.cycle;
-        if (Math.abs(left - this.v.scrollLeft) > 1) this.jump(left);
+    onWheel(event) {
+      const delta = event.deltaX || (event.shiftKey ? event.deltaY : 0);
+      if (event.ctrlKey || !delta ||
+          (!event.shiftKey && Math.abs(event.deltaY) >= Math.abs(delta))) return;
+      event.preventDefault();
+      clearTimeout(this.wheelTimer);
+      this.wheelTimer = setTimeout(() => { this.wheelDelta = 0; }, 150);
+      if (this.wheelDelta === null) return;
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? this.viewport.clientWidth : 1;
+      this.wheelDelta += delta * unit;
+      if (Math.abs(this.wheelDelta) >= 36) {
+        this.move(Math.sign(this.wheelDelta));
+        this.wheelDelta = null;
       }
-      this.target = null;
-      this.root.querySelector(".carousel-announcement").textContent =
-        `Video ${this.index + 1} trên ${this.items.length}`;
+    }
+    startDrag(event) {
+      if (!event.isPrimary || event.button !== 0 || event.target.closest(".inline-control")) return;
+      this.suppressClickUntil = 0;
+      this.drag = {
+        id: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        offset: 0,
+        moved: false,
+      };
+    }
+    moveDrag(event) {
+      const drag = this.drag;
+      if (!drag || event.pointerId !== drag.id) return;
+      const x = event.clientX - drag.x;
+      if (!drag.moved) {
+        const y = event.clientY - drag.y;
+        if (Math.max(Math.abs(x), Math.abs(y)) < 8) return;
+        if (Math.abs(y) > Math.abs(x)) {
+          this.drag = null;
+          return;
+        }
+        drag.moved = true;
+        drag.origin = this.position;
+        cancelAnimationFrame(this.motionFrame);
+        this.motionFrame = 0;
+        this.viewport.classList.add("is-dragging");
+        this.viewport.setPointerCapture(drag.id);
+        stopPlayback();
+      }
+      drag.offset = x;
+      drag.position = drag.origin - x / this.step;
+      if (this.cards.length === 2)
+        drag.position = Math.max(0, Math.min(1, drag.position));
+      if (!this.dragFrame) {
+        this.dragFrame = requestAnimationFrame(() => {
+          this.dragFrame = 0;
+          this.render(drag.position);
+        });
+      }
+    }
+    endDrag(event, cancelled = false) {
+      const drag = this.drag;
+      if (!drag || event.pointerId !== drag.id) return;
+      this.drag = null;
+      if (!drag.moved) return;
+      cancelAnimationFrame(this.dragFrame);
+      this.dragFrame = 0;
+      this.viewport.classList.remove("is-dragging");
+      if (this.viewport.hasPointerCapture(drag.id))
+        this.viewport.releasePointerCapture(drag.id);
+
+      this.suppressClickUntil = performance.now() + 250;
+      if (cancelled) {
+        this.settle(this.target);
+        return;
+      }
+      this.render(drag.position);
+      const origin = Math.round(drag.origin);
+      const threshold = Math.max(26, this.step * 0.18);
+      let target = Math.round(drag.position);
+      if (target === origin && Math.abs(drag.offset) >= threshold)
+        target -= Math.sign(drag.offset);
+      if (this.cards.length === 2) target = Math.max(0, Math.min(1, target));
+      this.settle(target);
     }
   }
   function source(value) {
@@ -577,6 +824,7 @@
       const v = el("video");
       v.controls = true;
       v.autoplay = true;
+      v.loop = item.id === "intro";
       v.playsInline = true;
       v.preload = "metadata";
       v.muted = !!item.muted;
@@ -676,7 +924,7 @@
     if (!item) return;
     const frame = el("div", "hero-screen");
     const caption = el("span", "hero-caption");
-    inlinePlayer(frame, item, "landscape");
+    inlinePlayer(frame, item, "landscape").prepareThumbnail(-1);
     caption.append(el("span", "", "VIDEO GIỚI THIỆU"));
     caption.append(el("small", "", "INTRO / SHOWREEL"));
     frame.append(caption);
@@ -768,7 +1016,10 @@
       },
       { threshold: 0.08, rootMargin: "0px 0px 35px 0px" },
     );
-    document.querySelectorAll("[data-reveal]").forEach((n) => {
+    const belowFold = [...document.querySelectorAll("[data-reveal]")].filter(
+      (n) => n.getBoundingClientRect().top >= window.innerHeight,
+    );
+    belowFold.forEach((n) => {
       n.classList.add("will-reveal");
       observer.observe(n);
     });
@@ -798,6 +1049,12 @@
   document
     .querySelectorAll("[data-icon]")
     .forEach((n) => n.replaceWith(icon(n.dataset.icon)));
+  setupTheme();
+  const workNote = document.querySelector(".work-note");
+  if (workNote) {
+    const hoverHint = el("span", "hover-hint", "Rê chuột ở thẻ giữa để xem thử · ");
+    workNote.replaceChildren(hoverHint, "Bấm video để phát từ đầu có tiếng");
+  }
   hero();
   new Carousel(
     document.getElementById("portrait-carousel"),
