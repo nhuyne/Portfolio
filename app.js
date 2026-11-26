@@ -116,14 +116,63 @@
   function stopPlayback() {
     activePlayer?.stop();
   }
+  const posterManifest = fetch("./videos/posters.json", { cache: "no-cache" })
+    .then((response) => response.ok ? response.json() : {})
+    .then((value) => value && typeof value === "object" ? value : {})
+    .catch(() => ({}));
+  let thumbnailCache = Promise.resolve(null);
+  try {
+    if ("caches" in window)
+      thumbnailCache = caches.open("evans-video-thumbnails-v1").catch(() => null);
+  } catch {
+    // Frame extraction also works when browser storage is unavailable.
+  }
+  function thumbnailKey(src) {
+    const key = new URL(src);
+    key.searchParams.set("evans-thumbnail", "v1");
+    return key.href;
+  }
+  async function readThumbnail(src) {
+    try {
+      const cache = await thumbnailCache;
+      const response = await cache?.match(thumbnailKey(src));
+      if (!response) return null;
+      const age = Date.now() - Number(response.headers.get("X-Evans-Cached-At"));
+      if (age > 86400000) return null;
+      return await response.blob();
+    } catch {
+      return null;
+    }
+  }
+  async function rememberThumbnail(src, canvas) {
+    try {
+      const cache = await thumbnailCache;
+      if (!cache) return;
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/webp", 0.76));
+      if (!blob) return;
+      await cache.put(thumbnailKey(src), new Response(blob, {
+        headers: { "Content-Type": blob.type, "X-Evans-Cached-At": String(Date.now()) },
+      }));
+      const keys = await cache.keys();
+      for (const key of keys.slice(0, Math.max(0, keys.length - 100)))
+        await cache.delete(key);
+    } catch {
+      // A full cache or cross-origin clip still has its in-memory thumbnail.
+    }
+  }
   const thumbnailQueue = [];
+  const runningThumbnails = new Set();
   let loadingThumbnails = 0;
   function loadThumbnails() {
+    if (document.hidden || dialog.open || activePlayer?.isPlaying()) return;
     thumbnailQueue.sort((a, b) => a.priority - b.priority);
-    while (loadingThumbnails < 3 && thumbnailQueue.length) {
-      const { load } = thumbnailQueue.shift();
+    const limit = navigator.connection?.saveData ? 1 : 2;
+    while (loadingThumbnails < limit && thumbnailQueue.length) {
+      const job = thumbnailQueue.shift();
       loadingThumbnails++;
-      load().finally(() => {
+      runningThumbnails.add(job);
+      job.load().catch(() => {}).finally(() => {
+        runningThumbnails.delete(job);
         loadingThumbnails--;
         loadThumbnails();
       });
@@ -210,7 +259,7 @@
       previewing = false,
       expanding = false,
       unavailable = false,
-      posterSrc = url(item.poster),
+      posterSrc = url(typeof item.poster === "string" ? item.poster : item.poster?.src),
       thumbnailJob = null,
       thumbnailReady = false,
       finishThumbnail = null;
@@ -220,11 +269,12 @@
       prepareThumbnail,
       hit,
       isManualPlayback: () => !previewing && !video.paused,
+      isPlaying: () => !video.paused,
     };
 
     function attachSource() {
       if (video.hasAttribute("src")) return;
-      video.preload = "auto";
+      video.preload = "metadata";
       video.src = src;
     }
     function releaseSource() {
@@ -238,53 +288,84 @@
     }
     function prepareThumbnail(priority) {
       if (thumbnailReady || unavailable || frame.classList.contains("has-frame")) return;
-      if (posterSrc) {
-        const image = el("img", "inline-poster");
-        image.alt = "";
-        image.decoding = "async";
-        image.fetchPriority = isIntro ? "high" : "low";
-        image.addEventListener("load", () => frame.classList.add("has-poster"), {
-          once: true,
-        });
-        image.addEventListener("error", () => {
-          image.remove();
-          posterSrc = "";
-          thumbnailReady = false;
-          prepareThumbnail(priority);
-        }, { once: true });
-        thumbnailReady = true;
-        frame.insertBefore(image, hit);
-        image.src = posterSrc;
-        return;
-      }
       if (thumbnailJob) {
         thumbnailJob.priority = Math.min(thumbnailJob.priority, priority);
         return;
       }
-      thumbnailJob = {
+      const job = {
+        player,
         priority,
-        load: () => new Promise((resolve) => {
-          if (thumbnailReady || unavailable) {
+        load: async () => {
+          const savedPoster = posterSrc || url((await posterManifest)[item.id]);
+          if (savedPoster && await showPoster(savedPoster)) {
             thumbnailJob = null;
-            resolve();
             return;
           }
-          const timeout = setTimeout(() => {
-            if (activePlayer === player) finishThumbnail?.();
-            else releaseSource();
-          }, 10000);
-          finishThumbnail = () => {
-            clearTimeout(timeout);
-            thumbnailJob = null;
-            finishThumbnail = null;
-            resolve();
-          };
-          if (video.readyState >= video.HAVE_CURRENT_DATA) showFirstFrame();
-          else attachSource();
-        }),
+          const cached = await readThumbnail(src);
+          if (cached) {
+            const local = URL.createObjectURL(cached);
+            const shown = await showPoster(local);
+            URL.revokeObjectURL(local);
+            if (shown) {
+              thumbnailJob = null;
+              return;
+            }
+          }
+          if (document.hidden || dialog.open || activePlayer?.isPlaying()) {
+            thumbnailQueue.push(job);
+            return;
+          }
+          return new Promise((resolve) => {
+            if (thumbnailReady || unavailable) {
+              thumbnailJob = null;
+              resolve();
+              return;
+            }
+            const timeout = setTimeout(() => {
+              if (activePlayer === player) finishThumbnail?.();
+              else releaseSource();
+            }, 10000);
+            finishThumbnail = () => {
+              clearTimeout(timeout);
+              thumbnailJob = null;
+              job.cancel = null;
+              finishThumbnail = null;
+              resolve();
+            };
+            job.cancel = () => {
+              releaseSource();
+              prepareThumbnail(job.priority);
+            };
+            if (video.readyState >= video.HAVE_CURRENT_DATA) showFirstFrame();
+            else attachSource();
+          });
+        },
       };
-      thumbnailQueue.push(thumbnailJob);
+      thumbnailJob = job;
+      thumbnailQueue.push(job);
       queueMicrotask(loadThumbnails);
+    }
+    function showPoster(imageSrc) {
+      return new Promise((resolve) => {
+        const image = el("img", "inline-poster");
+        image.alt = "";
+        image.decoding = "async";
+        image.fetchPriority = isIntro ? "high" : "low";
+        const timeout = setTimeout(() => finish(false), 5000);
+        function finish(loaded) {
+          clearTimeout(timeout);
+          image.onload = image.onerror = null;
+          if (loaded) {
+            thumbnailReady = true;
+            frame.classList.add("has-poster");
+          } else image.remove();
+          resolve(loaded);
+        }
+        image.onload = () => finish(true);
+        image.onerror = () => finish(false);
+        frame.insertBefore(image, hit);
+        image.src = imageSrc;
+      });
     }
     function saveThumbnail() {
       if (thumbnailReady) return true;
@@ -307,6 +388,7 @@
       frame.insertBefore(canvas, hit);
       frame.classList.add("has-poster");
       thumbnailReady = true;
+      rememberThumbnail(src, canvas);
       return true;
     }
     function showFirstFrame() {
@@ -348,6 +430,7 @@
       if (unload && activePlayer === player) activePlayer = null;
       updateLoading(false);
       updateSound();
+      queueMicrotask(loadThumbnails);
     }
     function playVideo(withSound, isPreview, restart = false) {
       clearTimeout(timer);
@@ -375,6 +458,9 @@
         if (video.error) showUnavailable();
         else stop();
       });
+      for (const job of runningThumbnails) {
+        if (job.player !== player) job.cancel?.();
+      }
       updateSound();
     }
     async function fullscreen() {
@@ -440,6 +526,11 @@
       hit.focus({ preventScroll: true });
     });
     fullscreenButton.addEventListener("click", fullscreen);
+    video.addEventListener("loadedmetadata", () => {
+      if (thumbnailJob && activePlayer !== player &&
+          video.readyState < video.HAVE_CURRENT_DATA && video.duration > 0)
+        video.currentTime = Math.min(0.001, video.duration / 2);
+    });
     video.addEventListener("loadeddata", showFirstFrame);
     video.addEventListener("waiting", () => {
       if (!previewing && activePlayer === player && !video.paused)
@@ -504,6 +595,7 @@
       this.suppressClickUntil = 0;
       this.wheelDelta = 0;
       this.wheelTimer = 0;
+      this.nearViewport = !("IntersectionObserver" in window);
 
       root.dataset.loop = String(this.items.length > 1);
       if (!this.items.length) {
@@ -524,6 +616,13 @@
       this.viewport.tabIndex = -1;
       this.measure();
       this.select(0);
+      if ("IntersectionObserver" in window) {
+        const observer = new IntersectionObserver(([entry]) => {
+          this.nearViewport = entry.isIntersecting;
+          if (this.nearViewport) this.warmThumbnails();
+        }, { rootMargin: "300px 0px" });
+        observer.observe(root);
+      }
       if ("ResizeObserver" in window) {
         new ResizeObserver(() => this.measure()).observe(this.track);
       } else {
@@ -615,14 +714,21 @@
         node.dataset.slot = caption.dataset.slot = String(offset);
         node.inert = Math.abs(offset) > 2;
         player.hit.tabIndex = offset === 0 ? 0 : -1;
-        player.prepareThumbnail(Math.abs(offset));
       }
+      this.warmThumbnails();
 
       const { hit } = this.cards[index].player;
       if (moveFocus) (hit.disabled ? this.viewport : hit).focus({ preventScroll: true });
       const item = this.items[index];
       const title = item.title || item.category || "Video";
       this.announcement.textContent = `${index + 1}/${this.items.length} · ${title}`;
+    }
+    warmThumbnails() {
+      if (!this.nearViewport) return;
+      for (const [i, { player }] of this.cards.entries()) {
+        const distance = Math.abs(this.distance(i, this.index));
+        if (distance <= 3) player.prepareThumbnail(distance);
+      }
     }
     settle(target) {
       const count = this.cards.length;
@@ -914,6 +1020,7 @@
     if (previousFocus?.isConnected)
       previousFocus.focus({ preventScroll: true });
     modalItems = [];
+    loadThumbnails();
   });
   dialog.addEventListener("keydown", (e) => {
     if (
@@ -1077,6 +1184,7 @@
   navigation();
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && !activePlayer?.expanded()) stopPlayback();
+    if (!document.hidden) loadThumbnails();
   });
   window.addEventListener("blur", () => {
     if (!activePlayer?.expanded()) stopPlayback();

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tạo ảnh bìa portfolio</title>
+    <style>
+      :root { color-scheme: dark; }
+      body {
+        margin: 0;
+        padding: clamp(20px, 6vw, 80px);
+        background: #101214;
+        color: #f4f1ea;
+        font: 16px/1.55 system-ui, sans-serif;
+      }
+      main {
+        max-width: 600px;
+        margin-inline: auto;
+        padding: clamp(20px, 4vw, 42px);
+        border: 1px solid #f4f1ea25;
+        border-radius: 12px;
+        background: #1d211e;
+      }
+      h1 { margin: 0; font-size: clamp(26px, 5vw, 38px); }
+      p { color: #d1d4cb; }
+      button {
+        padding: 11px 17px;
+        border: 0;
+        border-radius: 6px;
+        background: #ff784f;
+        color: #101214;
+        font: inherit;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      button:disabled { opacity: 0.55; cursor: default; }
+      button:focus-visible { outline: 2px solid white; outline-offset: 4px; }
+      output { display: block; margin-top: 16px; }
+      ul:empty { display: none; }
+      li { margin-block: 5px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Tạo ảnh bìa từ video</h1>
+      <p>Chọn thư mục <strong>videos</strong> trong portfolio. Khung hình đầu được trích tự động ngay trên máy và lưu vào <strong>videos/posters</strong>.</p>
+      <button type="button" id="choose">Chọn thư mục videos</button>
+      <output id="status" role="status"></output>
+      <ul id="issues"></ul>
+    </main>
+    <script>
+      "use strict";
+
+      const button = document.getElementById("choose");
+      const status = document.getElementById("status");
+      const issues = document.getElementById("issues");
+
+      function waitForVideo(video, eventName) {
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(
+            () => finish(new Error("Chờ video quá lâu.")),
+            15000,
+          );
+          const ready = () => finish();
+          const failed = () => finish(new Error("Trình duyệt chưa đọc được video."));
+
+          function finish(error) {
+            clearTimeout(timer);
+            video.removeEventListener(eventName, ready);
+            video.removeEventListener("error", failed);
+            if (error) reject(error);
+            else resolve();
+          }
+
+          video.addEventListener(eventName, ready, { once: true });
+          video.addEventListener("error", failed, { once: true });
+        });
+      }
+
+      async function makePoster(file, maxEdge) {
+        const source = URL.createObjectURL(file);
+        const video = document.createElement("video");
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = "auto";
+
+        try {
+          const metadata = waitForVideo(video, "loadedmetadata");
+          video.src = source;
+          await metadata;
+
+          const time = Math.min(0.001, video.duration / 2);
+          if (time > 0) {
+            const seeked = waitForVideo(video, "seeked");
+            video.currentTime = time;
+            await seeked;
+          }
+          if (video.readyState < video.HAVE_CURRENT_DATA)
+            await waitForVideo(video, "loadeddata");
+          if (!video.videoWidth || !video.videoHeight)
+            throw new Error("Không tìm thấy khung hình.");
+
+          const ratio = Math.min(1, maxEdge / Math.max(video.videoWidth, video.videoHeight));
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(video.videoWidth * ratio));
+          canvas.height = Math.max(1, Math.round(video.videoHeight * ratio));
+          canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+
+          let image = await new Promise((resolve) => canvas.toBlob(resolve, "image/webp", 0.76));
+          if (image?.type !== "image/webp")
+            image = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.78));
+          if (!image) throw new Error("Không lưu được ảnh bìa.");
+          return image;
+        } finally {
+          video.removeAttribute("src");
+          video.load();
+          URL.revokeObjectURL(source);
+        }
+      }
+
+      async function writeFile(folder, name, data) {
+        const file = await folder.getFileHandle(name, { create: true });
+        const writer = await file.createWritable();
+        try {
+          await writer.write(data);
+          await writer.close();
+        } catch (error) {
+          await writer.abort().catch(() => {});
+          throw error;
+        }
+      }
+
+      if (typeof window.showDirectoryPicker !== "function") {
+        status.textContent = "Mở file này bằng Chrome hoặc Microsoft Edge để chọn thư mục.";
+        button.disabled = true;
+      }
+
+      button.addEventListener("click", async () => {
+        button.disabled = true;
+        issues.replaceChildren();
+        status.textContent = "";
+
+        try {
+          const folder = await window.showDirectoryPicker({ mode: "readwrite" });
+          const clips = [];
+          for await (const entry of folder.values()) {
+            if (entry.kind === "file" && /\.mp4$/i.test(entry.name)) clips.push(entry);
+          }
+          if (!clips.length) {
+            status.textContent = "Chọn thư mục chứa trực tiếp các clip MP4, ví dụ intro.mp4 và doc01.mp4.";
+            return;
+          }
+          clips.sort((a, b) => a.name.localeCompare(b.name));
+
+          const output = await folder.getDirectoryHandle("posters", { create: true });
+          const manifest = Object.create(null);
+          for (const [index, entry] of clips.entries()) {
+            status.textContent = "Đang tạo ảnh " + (index + 1) + "/" + clips.length + " · " + entry.name;
+            try {
+              const id = entry.name.slice(0, -4);
+              const file = await entry.getFile();
+              const image = await makePoster(file, id === "intro" ? 960 : 640);
+              const name = id + (image.type === "image/webp" ? ".webp" : ".jpg");
+              await writeFile(output, name, image);
+              manifest[id] = "./videos/posters/" + encodeURIComponent(name) + "?v=" + file.lastModified;
+            } catch (error) {
+              const issue = document.createElement("li");
+              issue.textContent = entry.name + " · " + error.message;
+              issues.append(issue);
+            }
+          }
+
+          const total = Object.keys(manifest).length;
+          if (total) {
+            await writeFile(folder, "posters.json", JSON.stringify(manifest, null, 2) + "\n");
+            status.textContent = "Đã tạo " + total + "/" + clips.length + " ảnh bìa. Mở lại portfolio để xem.";
+          } else {
+            status.textContent = "Chưa tạo được ảnh bìa nào. Xem lỗi của từng clip bên dưới.";
+          }
+        } catch (error) {
+          status.textContent = error.name === "AbortError"
+            ? "Đã hủy chọn thư mục."
+            : "Chưa ghi được ảnh bìa. Kiểm tra quyền ghi vào thư mục videos.";
+        } finally {
+          button.disabled = false;
+        }
+      });
+    </script>
+  </body>
+</html>

@@ -30,8 +30,6 @@ window.EVANS_CONTENT = (() => {
         clip("doc11", "Video Voice nam 03"),
         clip("doc05", "Video Voice nữ 03"),
         clip("doc07", "Video Không voice"),
-        clip("doc08", "Video Voice nữ 04"),
-        clip("doc10", "Video Voice nữ"),
       ],
       landscape: [
         clip("ngang02", "Video Lịch"),
@@ -39,9 +37,6 @@ window.EVANS_CONTENT = (() => {
         clip("ngang03", "Video Giới Thiệu Sản Phẩm"),
         clip("ngang04", "Video Recap Sự Kiện 01"),
         clip("ngang05", "Video Recap Sự Kiện 02"),
-        clip("ngang06", "Video Recap Sự Kiện 03"),
-        clip("ngang07", "Video Recap Sự Kiện 04"),
-        clip("ngang08", "Video Recap Sự Kiện 05"),
         clip("ngang09", "Video Giới Thiệu Sản Phẩm 02"),
       ],
     },
