@@ -123,13 +123,13 @@
   let thumbnailCache = Promise.resolve(null);
   try {
     if ("caches" in window)
-      thumbnailCache = caches.open("evans-video-thumbnails-v1").catch(() => null);
+      thumbnailCache = caches.open("evans-video-thumbnails-v2").catch(() => null);
   } catch {
     // Frame extraction also works when browser storage is unavailable.
   }
   function thumbnailKey(src) {
     const key = new URL(src);
-    key.searchParams.set("evans-thumbnail", "v1");
+    key.searchParams.set("evans-thumbnail", "v2");
     return key.href;
   }
   async function readThumbnail(src) {
@@ -177,6 +177,62 @@
         loadThumbnails();
       });
     }
+  }
+  const bufferPlayers = new Set();
+  const retainedBuffers = new Set();
+  let bufferTimer = 0;
+  function scheduleBuffering(delay = 100) {
+    clearTimeout(bufferTimer);
+    bufferTimer = setTimeout(bufferVideos, delay);
+  }
+  function bufferVideos() {
+    const connection = navigator.connection;
+    const limited = connection?.saveData || /(^|-)2g$/.test(connection?.effectiveType || "");
+    const smallDevice = innerWidth <= 640 || navigator.deviceMemory <= 4;
+    const capacity = limited ? 1 : smallDevice ? 3 : 5;
+    const candidates = [...bufferPlayers]
+      .filter((player) => Number.isFinite(player.bufferPriority))
+      .map((player) => {
+        const rect = player.frame.getBoundingClientRect();
+        const away = Math.max(0, rect.top - innerHeight, -rect.bottom);
+        const intent = performance.now() < player.intentUntil ? -20 : 0;
+        return { player, priority: player.bufferPriority + away / 200 + intent };
+      })
+      .sort((a, b) => a.priority - b.priority);
+    const wanted = new Set(candidates.slice(0, capacity).map(({ player }) => player));
+    if (activePlayer) wanted.add(activePlayer);
+    if (document.hidden || dialog.open) {
+      wanted.clear();
+      if (activePlayer?.expanded()) wanted.add(activePlayer);
+    }
+    for (const player of retainedBuffers) {
+      if (!wanted.has(player)) {
+        retainedBuffers.delete(player);
+        player.releaseBuffer();
+      }
+    }
+    for (const player of wanted) retainedBuffers.add(player);
+    if (document.hidden || dialog.open) return;
+
+    if (activePlayer?.isPlaying()) {
+      for (const player of retainedBuffers) {
+        if (player !== activePlayer && player.buffering)
+          player.releaseBuffer();
+      }
+      return;
+    }
+    const concurrency = limited ? 1 : 2;
+    let loading = [...retainedBuffers].filter((player) => player.buffering).length;
+    for (const { player } of candidates) {
+      if (loading >= concurrency) break;
+      if (wanted.has(player) && player.canBuffer()) {
+        player.preloadPlayback();
+        loading++;
+      }
+    }
+    const retries = [...wanted].map((player) => player.retryDelay()).filter((delay) => delay > 0);
+    if (loading < concurrency && retries.length)
+      scheduleBuffering(Math.min(...retries) + 20);
   }
   const players = new WeakMap();
   const playerObserver =
@@ -262,22 +318,89 @@
       posterSrc = url(typeof item.poster === "string" ? item.poster : item.poster?.src),
       thumbnailJob = null,
       thumbnailReady = false,
-      finishThumbnail = null;
+      finishThumbnail = null,
+      bufferTimeout = 0,
+      bufferRetryAt = 0,
+      videoFrameCallback = 0;
     const player = {
       stop,
       expanded,
       prepareThumbnail,
       hit,
+      frame,
+      bufferPriority: Infinity,
+      intentUntil: 0,
+      buffering: false,
+      setBufferPriority,
+      preloadPlayback,
+      releaseBuffer: () => releaseSource(true),
+      canBuffer: () => !unavailable && !player.buffering &&
+        Date.now() >= bufferRetryAt && !playbackReady(),
+      retryDelay: () => Math.max(0, bufferRetryAt - Date.now()),
       isManualPlayback: () => !previewing && !video.paused,
       isPlaying: () => !video.paused,
     };
 
-    function attachSource() {
+    function attachSource(preload = "metadata") {
+      video.preload = preload;
       if (video.hasAttribute("src")) return;
-      video.preload = "metadata";
+      if (video.requestVideoFrameCallback) {
+        videoFrameCallback = video.requestVideoFrameCallback(() => {
+          videoFrameCallback = 0;
+          if (!video.seeking && video.readyState >= video.HAVE_CURRENT_DATA)
+            showFirstFrame();
+        });
+      }
       video.src = src;
     }
-    function releaseSource() {
+    function playbackReady() {
+      if (video.readyState < video.HAVE_FUTURE_DATA) return false;
+      const target = Number.isFinite(video.duration) ? Math.min(8, video.duration) : 8;
+      const ranges = video.buffered;
+      return ranges.length > 0 && ranges.start(0) <= 0.05 &&
+        ranges.end(0) >= target - 0.05;
+    }
+    function finishBuffer() {
+      clearTimeout(bufferTimeout);
+      player.buffering = false;
+      scheduleBuffering();
+    }
+    function setBufferPriority(priority) {
+      if (player.bufferPriority === priority) return;
+      player.bufferPriority = priority;
+      scheduleBuffering();
+    }
+    function preloadPlayback() {
+      player.buffering = true;
+      bufferTimeout = setTimeout(() => {
+        bufferRetryAt = Date.now() + 15000;
+        video.preload = "metadata";
+        finishBuffer();
+        scheduleBuffering(15000);
+      }, 20000);
+      attachSource("auto");
+    }
+    function checkBuffer() {
+      if (!player.buffering || !playbackReady()) return;
+      video.preload = "metadata";
+      finishBuffer();
+    }
+    function hintPlayback() {
+      player.intentUntil = performance.now() + 2000;
+      bufferRetryAt = 0;
+      scheduleBuffering(0);
+    }
+    function releaseSource(force = false) {
+      if (!force && retainedBuffers.has(player) && !unavailable) {
+        finishThumbnail?.();
+        return;
+      }
+      clearTimeout(bufferTimeout);
+      player.buffering = false;
+      if (videoFrameCallback) {
+        video.cancelVideoFrameCallback(videoFrameCallback);
+        videoFrameCallback = 0;
+      }
       if (video.hasAttribute("src")) {
         video.removeAttribute("src");
         video.load();
@@ -333,11 +456,11 @@
               resolve();
             };
             job.cancel = () => {
-              releaseSource();
+              releaseSource(true);
               prepareThumbnail(job.priority);
             };
             if (video.readyState >= video.HAVE_CURRENT_DATA) showFirstFrame();
-            else attachSource();
+            else if (!player.buffering) attachSource();
           });
         },
       };
@@ -423,6 +546,8 @@
       previewing = false;
       video.pause();
       if (unload) releaseSource();
+      if (unload && thumbnailReady) frame.classList.remove("has-frame");
+      if (unload) bar.style.transform = "scaleX(0)";
       video.muted = true;
       frame.classList.remove("is-playing");
       pauseButton.hidden = true;
@@ -431,6 +556,7 @@
       updateLoading(false);
       updateSound();
       queueMicrotask(loadThumbnails);
+      scheduleBuffering();
     }
     function playVideo(withSound, isPreview, restart = false) {
       clearTimeout(timer);
@@ -446,7 +572,9 @@
       previewing = isPreview;
       video.loop = isPreview || isIntro;
       video.muted = !withSound;
-      attachSource();
+      clearTimeout(bufferTimeout);
+      player.buffering = false;
+      attachSource("auto");
       if (restart && video.currentTime !== 0) {
         video.currentTime = 0;
         bar.style.transform = "scaleX(0)";
@@ -461,6 +589,7 @@
       for (const job of runningThumbnails) {
         if (job.player !== player) job.cancel?.();
       }
+      scheduleBuffering(0);
       updateSound();
     }
     async function fullscreen() {
@@ -499,6 +628,9 @@
       fullscreenButton.disabled = true;
     }
 
+    frame.addEventListener("pointerenter", hintPlayback);
+    frame.addEventListener("focusin", hintPlayback);
+    frame.addEventListener("pointerdown", hintPlayback, { passive: true });
     frame.addEventListener("pointermove", (event) => {
       if (
         !hoverArmed || unavailable || !video.paused || !canPreview() ||
@@ -531,7 +663,17 @@
           video.readyState < video.HAVE_CURRENT_DATA && video.duration > 0)
         video.currentTime = Math.min(0.001, video.duration / 2);
     });
-    video.addEventListener("loadeddata", showFirstFrame);
+    video.addEventListener("loadeddata", () => {
+      if (!video.requestVideoFrameCallback && !video.seeking)
+        requestAnimationFrame(showFirstFrame);
+    });
+    video.addEventListener("seeked", () => {
+      if (!thumbnailReady && video.readyState >= video.HAVE_CURRENT_DATA)
+        requestAnimationFrame(showFirstFrame);
+    });
+    video.addEventListener("progress", checkBuffer);
+    video.addEventListener("canplaythrough", checkBuffer);
+    video.addEventListener("suspend", checkBuffer);
     video.addEventListener("waiting", () => {
       if (!previewing && activePlayer === player && !video.paused)
         updateLoading(true);
@@ -556,7 +698,11 @@
     video.addEventListener("error", () => {
       if (!video.hasAttribute("src")) return;
       if (activePlayer === player) showUnavailable();
-      else releaseSource();
+      else {
+        bufferRetryAt = Date.now() + 30000;
+        releaseSource(true);
+        scheduleBuffering(30000);
+      }
     });
     video.addEventListener("timeupdate", () => {
       bar.style.transform = `scaleX(${video.duration ? video.currentTime / video.duration : 0})`;
@@ -567,6 +713,7 @@
     video.addEventListener("webkitendfullscreen", () => (video.controls = false));
     updateSound();
     if (!src) showUnavailable();
+    bufferPlayers.add(player);
     players.set(frame, player);
     playerObserver?.observe(frame);
     return player;
@@ -596,6 +743,7 @@
       this.wheelDelta = 0;
       this.wheelTimer = 0;
       this.nearViewport = !("IntersectionObserver" in window);
+      this.lastDirection = 1;
 
       root.dataset.loop = String(this.items.length > 1);
       if (!this.items.length) {
@@ -619,8 +767,8 @@
       if ("IntersectionObserver" in window) {
         const observer = new IntersectionObserver(([entry]) => {
           this.nearViewport = entry.isIntersecting;
-          if (this.nearViewport) this.warmThumbnails();
-        }, { rootMargin: "300px 0px" });
+          this.warmThumbnails();
+        }, { rootMargin: "700px 0px" });
         observer.observe(root);
       }
       if ("ResizeObserver" in window) {
@@ -706,7 +854,10 @@
     updateSelection(index) {
       if (index === this.index) return;
       const moveFocus = this.track.contains(document.activeElement);
-      if (this.index >= 0) stopPlayback();
+      if (this.index >= 0) {
+        this.lastDirection = Math.sign(this.distance(index, this.index)) || this.lastDirection;
+        stopPlayback();
+      }
       this.index = index;
 
       for (const [i, { node, player, caption }] of this.cards.entries()) {
@@ -724,10 +875,12 @@
       this.announcement.textContent = `${index + 1}/${this.items.length} · ${title}`;
     }
     warmThumbnails() {
-      if (!this.nearViewport) return;
       for (const [i, { player }] of this.cards.entries()) {
-        const distance = Math.abs(this.distance(i, this.index));
-        if (distance <= 3) player.prepareThumbnail(distance);
+        const offset = this.distance(i, this.index);
+        const distance = Math.abs(offset);
+        const ahead = Math.sign(offset) === this.lastDirection ? 1 : 0;
+        player.setBufferPriority(this.nearViewport && distance <= 2 ? distance * 2 - ahead : Infinity);
+        if (this.nearViewport && distance <= 3) player.prepareThumbnail(distance);
       }
     }
     settle(target) {
@@ -1021,6 +1174,7 @@
       previousFocus.focus({ preventScroll: true });
     modalItems = [];
     loadThumbnails();
+    scheduleBuffering();
   });
   dialog.addEventListener("keydown", (e) => {
     if (
@@ -1036,7 +1190,13 @@
     if (!item) return;
     const frame = el("div", "hero-screen");
     const caption = el("span", "hero-caption");
-    inlinePlayer(frame, item, "landscape").prepareThumbnail(-1);
+    const player = inlinePlayer(frame, item, "landscape");
+    player.prepareThumbnail(-1);
+    if ("IntersectionObserver" in window) {
+      new IntersectionObserver(([entry]) => {
+        player.setBufferPriority(entry.isIntersecting ? -1 : Infinity);
+      }, { rootMargin: "350px 0px" }).observe(frame);
+    } else player.setBufferPriority(-1);
     caption.append(el("span", "", "VIDEO GIỚI THIỆU"));
     caption.append(el("small", "", "INTRO / SHOWREEL"));
     frame.append(caption);
@@ -1185,7 +1345,10 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && !activePlayer?.expanded()) stopPlayback();
     if (!document.hidden) loadThumbnails();
+    scheduleBuffering(0);
   });
+  window.addEventListener("scroll", () => scheduleBuffering(120), { passive: true });
+  navigator.connection?.addEventListener("change", () => scheduleBuffering(0));
   window.addEventListener("blur", () => {
     if (!activePlayer?.expanded()) stopPlayback();
   });
