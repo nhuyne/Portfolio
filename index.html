@@ -3,6 +3,11 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' https: data: blob:; media-src 'self' https: blob:; connect-src 'self' https: ws://localhost:* ws://127.0.0.1:*; frame-src https://www.youtube-nocookie.com https://player.vimeo.com; object-src 'none'; base-uri 'self'; form-action 'none'"
+    />
     <meta name="theme-color" content="#101214" />
     <title>Evans Dang — Video Editor</title>
     <meta
@@ -17,10 +22,13 @@
     />
     <meta
       property="og:image"
-      content="https://evans-dang-portfolio.hoanghoat.chatgpt.site/assets/demo-filmstrip.png"
+      content="./assets/demo-filmstrip.png"
     />
     <meta property="og:locale" content="vi_VN" />
     <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml" />
+    <script src="./theme-init.js"></script>
+    <link rel="preload" href="./assets/fonts/manrope-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="./assets/fonts/manrope-vietnamese.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="./assets/fonts/fonts.css" />
     <link rel="stylesheet" href="./styles.css" />
     <script src="./content.js" defer></script>
@@ -38,11 +46,21 @@
           >EVANS DANG<span></span
         ></a>
         <nav aria-label="Điều hướng chính">
+          <div class="nav-links" id="primary-links">
           <a class="nav-link" href="#tac-pham">Tác phẩm</a
           ><a class="nav-link" href="#dich-vu">Dịch vụ</a
           ><a class="nav-link" href="#thiet-ke">Thiết kế</a
           ><a class="nav-link" href="#gioi-thieu">Giới thiệu</a
-          ><a class="button primary small" href="#lien-he"
+          >
+          </div>
+          <button
+            class="menu-toggle"
+            type="button"
+            aria-expanded="false"
+            aria-controls="primary-links"
+            aria-label="Mở menu điều hướng"
+          ><i data-icon="menu"></i></button>
+          <a class="button primary small" href="#lien-he"
             >Liên hệ <i data-icon="diagonal"></i
           ></a>
         </nav>
@@ -62,10 +80,10 @@
             <i data-icon="globe"></i>Có nhận dựng video tiếng Anh
           </p>
           <div class="actions">
-            <a class="button primary" href="#lien-he"
-              >Trao đổi hợp tác <i data-icon="arrow"></i></a
-            ><a class="button outline" href="#tac-pham"
+            <a class="button primary" href="#tac-pham"
               ><i data-icon="play"></i>Xem tác phẩm</a
+            ><a class="button outline" href="#lien-he"
+              >Trao đổi hợp tác</a
             >
           </div>
         </div>
@@ -82,7 +100,7 @@
       >
         <div class="monogram" aria-hidden="true">ED</div>
         <div>
-          <span class="section-index">01 / ABOUT ME</span>
+          <span class="section-index">ABOUT ME</span>
           <h2 id="about-title">Về tôi<span class="accent">.</span></h2>
           <p id="about-text">
             Mình là Evans Dang, Video Editor với 3 năm kinh nghiệm dựng video đa
@@ -103,7 +121,7 @@
       >
         <div class="section-heading" data-reveal>
           <div>
-            <span class="section-index">02 / SELECTED WORK</span>
+            <span class="section-index">SELECTED WORK</span>
             <h2 id="works-title">
               Tác phẩm chọn lọc<span class="accent">.</span>
             </h2>
@@ -176,6 +194,10 @@
           </div>
           <p class="sr-only carousel-announcement" aria-live="polite"></p>
         </div>
+        <div class="work-contact" data-reveal>
+          <p>Cùng tạo nên phong cách cho kênh của bạn.</p>
+          <a class="button outline" href="#lien-he">Trao đổi dự án</a>
+        </div>
       </section>
       <section
         class="services container divider"
@@ -184,7 +206,7 @@
       >
         <div class="section-heading" data-reveal>
           <div>
-            <span class="section-index">03 / LET’S WORK TOGETHER</span>
+            <span class="section-index">LET’S WORK TOGETHER</span>
             <h2 id="services-title">
               Đồng hành cùng kênh của bạn<span class="accent">.</span>
             </h2>
@@ -249,7 +271,7 @@
       >
         <div class="design-heading" data-reveal>
           <div>
-            <span class="section-index">04 / DESIGN</span>
+            <span class="section-index">DESIGN</span>
             <h2 id="design-title">Thiết kế<span class="accent">.</span></h2>
           </div>
           <span class="quiet-badge" id="design-status">Đang cập nhật</span>
@@ -257,7 +279,6 @@
         <div class="design-empty surface" id="design-empty" data-reveal>
           <i data-icon="pen"></i>
           <p>Các ấn phẩm thiết kế sẽ được bổ sung tại đây.</p>
-          <span>Một góc sáng tạo khác, sắp ra mắt.</span>
         </div>
         <div class="design-grid" id="design-grid" hidden></div>
       </section>
