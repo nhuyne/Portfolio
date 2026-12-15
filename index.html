@@ -6,7 +6,7 @@
     <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' https: data: blob:; media-src 'self' https: blob:; connect-src 'self' https: ws://localhost:* ws://127.0.0.1:*; frame-src https://www.youtube-nocookie.com https://player.vimeo.com; object-src 'none'; base-uri 'self'; form-action 'none'"
+      content="default-src 'self'; script-src 'self'; script-src-attr 'none'; style-src 'self'; style-src-attr 'none'; font-src 'self'; img-src 'self' https: data: blob:; media-src 'self' https: blob:; connect-src 'self' https://*.workers.dev; frame-src https://www.youtube-nocookie.com https://player.vimeo.com; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <meta name="theme-color" content="#101214" />
     <title>Evans Dang — Video Editor</title>
@@ -22,19 +22,25 @@
     />
     <meta
       property="og:image"
-      content="./assets/demo-filmstrip.png"
+      content="./assets/share-cover.webp"
     />
     <meta property="og:locale" content="vi_VN" />
     <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml" />
     <script src="./theme-init.js"></script>
     <link rel="preload" href="./assets/fonts/manrope-latin.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="./assets/fonts/manrope-vietnamese.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="./assets/fonts/cormorant-italic-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="./assets/fonts/cormorant-italic-vietnamese.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="./assets/fonts/fonts.css" />
     <link rel="stylesheet" href="./styles.css" />
     <script src="./content.js" defer></script>
+    <script src="./site-settings.js" defer></script>
+    <script src="./media-policy.js" defer></script>
     <script src="./app.js" defer></script>
+    <script src="./visit-counter.js" defer></script>
   </head>
   <body>
+    <noscript><p class="noscript-note">Bật JavaScript để xem carousel. Bạn vẫn có thể liên hệ qua Zalo hoặc email ở cuối trang.</p></noscript>
     <div id="dau-trang" aria-hidden="true"></div>
     <a class="skip" href="#tac-pham">Đến phần tác phẩm</a>
     <header class="header">
@@ -56,10 +62,14 @@
           <button
             class="menu-toggle"
             type="button"
+            disabled
             aria-expanded="false"
             aria-controls="primary-links"
             aria-label="Mở menu điều hướng"
           ><i data-icon="menu"></i></button>
+          <button class="theme-toggle" type="button" disabled role="switch" aria-label="Chế độ sáng" aria-checked="false" title="Bật đèn">
+            <i data-icon="bulb"></i><span aria-hidden="true">Bật đèn</span>
+          </button>
           <a class="button primary small" href="#lien-he"
             >Liên hệ <i data-icon="diagonal"></i
           ></a>
@@ -102,10 +112,7 @@
         <div>
           <span class="section-index">ABOUT ME</span>
           <h2 id="about-title">Về tôi<span class="accent">.</span></h2>
-          <p id="about-text">
-            Mình là Evans Dang, Video Editor với 3 năm kinh nghiệm dựng video đa
-            thể loại.
-          </p>
+          <p id="about-text" class="is-collapsed">Mình là Evans Dang, Video Editor với <strong class="accent">3 năm kinh nghiệm</strong> dựng video <strong class="accent">đa thể loại</strong>: từ <strong class="accent">phóng sự</strong>, <strong class="accent">du lịch</strong>, <strong class="accent">phỏng vấn</strong> đến <strong class="accent">video sản phẩm</strong> và nội dung social. Mình làm việc với <strong class="accent">Premiere Pro</strong>, <strong class="accent">CapCut</strong> và <strong class="accent">After Effects</strong>, dựng video cho <strong class="accent">Facebook</strong>, <strong class="accent">TikTok</strong> và <strong class="accent">quảng cáo (Ads)</strong>. Mình mong muốn <strong class="accent">đồng hành lâu dài</strong> cùng creator và thương hiệu, từ góp ý ý tưởng, hướng dẫn tự quay đến hoàn thiện video.</p>
           <div class="software">
             Premiere Pro <span>·</span> CapCut <span>·</span> After Effects
           </div>
@@ -144,12 +151,14 @@
               <span>Kéo để xem thêm</span><i data-icon="infinity"></i
               ><button
                 class="round carousel-prev"
+                disabled
                 aria-label="Video dọc trước"
                 type="button"
               >
                 <i data-icon="left"></i></button
               ><button
                 class="round carousel-next"
+                disabled
                 aria-label="Video dọc tiếp theo"
                 type="button"
               >
@@ -176,12 +185,14 @@
               <span>Kéo để xem thêm</span><i data-icon="infinity"></i
               ><button
                 class="round carousel-prev"
+                disabled
                 aria-label="Video ngang trước"
                 type="button"
               >
                 <i data-icon="left"></i></button
               ><button
                 class="round carousel-next"
+                disabled
                 aria-label="Video ngang tiếp theo"
                 type="button"
               >
@@ -334,6 +345,10 @@
         ><span>© <span id="year">2026</span> Evans Dang</span
         ><a class="back-top" href="#dau-trang" aria-label="Về đầu trang">↑</a>
       </div>
+      <p class="visit-counter" id="visit-counter" data-state="unconfigured">
+        <span>Lượt ghé thăm</span><span aria-hidden="true">·</span>
+        <span id="visit-counter-value" aria-live="polite">Chưa kết nối</span>
+      </p>
     </footer>
     <dialog id="media-dialog" aria-labelledby="modal-title">
       <div class="modal-panel">

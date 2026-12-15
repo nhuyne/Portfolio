@@ -354,6 +354,7 @@ h1 em {
 }
 .hero-media {
   min-width: 0;
+  aspect-ratio: 16 / 9;
 }
 .hero-screen {
   width: 100%;
@@ -1167,7 +1168,7 @@ h2 {
   font-weight: 800;
   letter-spacing: -17px;
   line-height: 1.08;
-  background: url("./assets/demo-filmstrip.png") center/cover;
+  background: url("./assets/ed-texture.webp") center/cover;
   background-clip: text;
   -webkit-background-clip: text;
   color: transparent;
@@ -2369,4 +2370,20 @@ nav {
     padding-inline: 10px;
     font-size: 0.8125rem;
   }
+}
+
+/* Giữ sẵn vùng thông tin và điều khiển khi nội dung tải ở nền. */
+.footer { flex-wrap: wrap; }
+.visit-counter {
+  flex-basis: 100%; min-height: 24px; display: flex;
+  justify-content: flex-end; gap: 8px; margin-top: -8px;
+  color: var(--muted); font-size: 0.875rem; line-height: 1.7;
+  font-variant-numeric: tabular-nums;
+}
+#visit-counter-value { min-width: 8ch; text-align: right; }
+.inline-loading { max-width: calc(100% - 24px); white-space: normal; text-align: center; font-size: 0.875rem; }
+.modal-close { width: 44px; height: 44px; }
+.noscript-note { padding: 16px; background: var(--control-hover); }
+@media (max-width: 640px) {
+  .visit-counter { width: 100%; margin-top: 0; justify-content: flex-start; }
 }

@@ -8,6 +8,9 @@
     // The button still works when browser storage is unavailable.
   }
 
+  const policy = () => window.EVANS_MEDIA_POLICY.read();
+  const carousels = [];
+  let backgroundReady = false;
   const data = window.EVANS_CONTENT || {},
     reduced = matchMedia("(prefers-reduced-motion: reduce)"),
     fine = matchMedia("(hover: hover) and (pointer: fine)");
@@ -69,14 +72,14 @@
   function setupTheme() {
     const nav = document.querySelector(".header nav");
     if (!nav) return;
-    const toggle = el("button", "theme-toggle");
+    const toggle = nav.querySelector(".theme-toggle") || el("button", "theme-toggle");
     const label = el("span");
     toggle.type = "button";
     toggle.setAttribute("role", "switch");
     toggle.setAttribute("aria-label", "Chế độ sáng");
-    toggle.append(icon("bulb"), label);
+    toggle.replaceChildren(icon("bulb"), label);
     label.setAttribute("aria-hidden", "true");
-    nav.insertBefore(toggle, nav.querySelector('a[href="#lien-he"]'));
+    if (!toggle.isConnected) nav.insertBefore(toggle, nav.querySelector('a[href="#lien-he"]'));
 
     function updateToggle() {
       const light = page.dataset.theme === "light";
@@ -95,13 +98,15 @@
       } catch {}
     });
     updateToggle();
+    toggle.disabled = false;
   }
   function url(value) {
     if (typeof value !== "string" || !value.trim()) return "";
     try {
       const u = new URL(value, document.baseURI);
       if (u.username || u.password) return "";
-      const supported = ["http:", "https:"].includes(u.protocol) ||
+      const supported = (u.protocol === "https:" ||
+        (u.protocol === "http:" && location.protocol !== "https:")) ||
         (location.protocol === "file:" && u.protocol === "file:");
       return supported ? u.href : "";
     } catch {
@@ -121,13 +126,13 @@
     activePlayer?.stop();
   }
   const manifestController = new AbortController();
-  const manifestTimeout = setTimeout(() => manifestController.abort(), 5000);
+  const manifestTimeout = setTimeout(() => manifestController.abort(), 1800);
   const posterManifest = fetch("./videos/posters.json", {
     cache: "no-cache",
     signal: manifestController.signal,
   })
     .then((response) => response.ok ? response.json() : {})
-    .then((value) => value && typeof value === "object" ? value : {})
+    .then((value) => value && typeof value === "object" && !Array.isArray(value) ? value : {})
     .catch(() => ({}))
     .finally(() => clearTimeout(manifestTimeout));
   let thumbnailCache = Promise.resolve(null);
@@ -176,12 +181,23 @@
   const thumbnailQueue = [];
   const runningThumbnails = new Set();
   let loadingThumbnails = 0;
+  function mediaJobs() {
+    return [...runningThumbnails].filter((job) => job.extracting && !job.player.buffering).length +
+      [...bufferPlayers].filter((player) => player.buffering).length;
+  }
+  function frameAllowed(job) {
+    return backgroundReady && !document.hidden && !dialog.open && !activePlayer?.isPlaying() &&
+      policy().automatic && Number.isFinite(job.player.bufferPriority) &&
+      (job.player.buffering || mediaJobs() < policy().concurrency);
+  }
   function loadThumbnails() {
-    if (document.hidden || dialog.open || activePlayer?.isPlaying()) return;
+    if (document.hidden || dialog.open) return;
     thumbnailQueue.sort((a, b) => a.priority - b.priority);
-    const limit = navigator.connection?.saveData ? 1 : 2;
+    const limit = policy().thumbnails;
     while (loadingThumbnails < limit && thumbnailQueue.length) {
-      const job = thumbnailQueue.shift();
+      const index = thumbnailQueue.findIndex((job) => job.phase !== "frame" || frameAllowed(job));
+      if (index < 0) break;
+      const [job] = thumbnailQueue.splice(index, 1);
       loadingThumbnails++;
       runningThumbnails.add(job);
       job.load().catch(() => {}).finally(() => {
@@ -194,17 +210,25 @@
   const bufferPlayers = new Set();
   const retainedBuffers = new Set();
   let bufferTimer = 0;
+  let bufferDue = Infinity;
   function scheduleBuffering(delay = 100) {
+    const due = performance.now() + delay;
+    if (bufferTimer && bufferDue <= due) return;
     clearTimeout(bufferTimer);
-    bufferTimer = setTimeout(bufferVideos, delay);
+    bufferDue = due;
+    bufferTimer = setTimeout(() => {
+      bufferTimer = 0;
+      bufferDue = Infinity;
+      bufferVideos();
+    }, delay);
   }
   function bufferVideos() {
-    const connection = navigator.connection;
-    const limited = connection?.saveData || /(^|-)2g$/.test(connection?.effectiveType || "");
-    const smallDevice = innerWidth <= 640 || navigator.deviceMemory <= 4;
-    const capacity = limited ? 1 : smallDevice ? 3 : 5;
+    const budget = policy();
+    const limited = !budget.automatic;
+    const capacity = budget.capacity;
     const candidates = [...bufferPlayers]
-      .filter((player) => Number.isFinite(player.bufferPriority))
+      .filter((player) => Number.isFinite(player.bufferPriority) &&
+        (budget.automatic || performance.now() < player.intentUntil))
       .map((player) => {
         const rect = player.frame.getBoundingClientRect();
         const away = Math.max(0, rect.top - innerHeight, -rect.bottom);
@@ -225,7 +249,7 @@
       }
     }
     for (const player of wanted) retainedBuffers.add(player);
-    if (document.hidden || dialog.open) return;
+    if (document.hidden || dialog.open || !backgroundReady) return;
 
     const playing = activePlayer?.isPlaying();
     if (playing && (limited || !activePlayer.canShareBandwidth())) {
@@ -235,8 +259,8 @@
       }
       return;
     }
-    const concurrency = limited || playing ? 1 : 2;
-    let loading = [...retainedBuffers].filter((player) => player.buffering).length;
+    const concurrency = playing ? 1 : budget.concurrency;
+    let loading = mediaJobs();
     for (const { player } of candidates) {
       if (loading >= concurrency) break;
       if (wanted.has(player) && player.canBuffer()) {
@@ -247,6 +271,7 @@
     const retries = [...wanted].map((player) => player.retryDelay()).filter((delay) => delay > 0);
     if (loading < concurrency && retries.length)
       scheduleBuffering(Math.min(...retries) + 20);
+    loadThumbnails();
   }
   const players = new WeakMap();
   const playerObserver =
@@ -350,6 +375,8 @@
       bufferTimeout = 0,
       bufferRetryAt = 0,
       videoFrameCallback = 0;
+    let loadingTimer = 0;
+    let playbackBlocked = false;
     const player = {
       stop,
       expanded,
@@ -384,7 +411,8 @@
     }
     function playbackReady() {
       if (video.readyState < video.HAVE_FUTURE_DATA) return false;
-      const target = Number.isFinite(video.duration) ? Math.min(8, video.duration) : 8;
+      const seconds = policy().seconds;
+      const target = Number.isFinite(video.duration) ? Math.min(seconds, video.duration) : seconds;
       const ranges = video.buffered;
       return ranges.length > 0 && ranges.start(0) <= 0.05 &&
         ranges.end(0) >= target - 0.05;
@@ -451,7 +479,7 @@
       finishThumbnail?.();
     }
     function prepareThumbnail(priority) {
-      if (thumbnailReady || unavailable || frame.classList.contains("has-frame")) return;
+      if (!src || thumbnailReady || unavailable || frame.classList.contains("has-frame")) return;
       if (thumbnailJob) {
         thumbnailJob.priority = Math.min(thumbnailJob.priority, priority);
         return;
@@ -459,8 +487,14 @@
       const job = {
         player,
         priority,
+        phase: "poster",
+        extracting: false,
+        parked: false,
         load: async () => {
-          const savedPoster = posterSrc || url((await posterManifest)[item.id]);
+          if (thumbnailReady || unavailable) { thumbnailJob = null; return; }
+          if (job.phase === "poster") {
+          const manifest = await posterManifest;
+          const savedPoster = posterSrc || url(Object.hasOwn(manifest, item.id) ? manifest[item.id] : "");
           if (savedPoster && await showPoster(savedPoster)) {
             thumbnailJob = null;
             return;
@@ -475,10 +509,11 @@
               return;
             }
           }
-          if (document.hidden || dialog.open || activePlayer?.isPlaying()) {
-            thumbnailQueue.push(job);
-            return;
+          job.phase = "frame";
           }
+          if (!frameAllowed(job)) { thumbnailQueue.push(job); return; }
+          job.extracting = true;
+          job.parked = false;
           return new Promise((resolve) => {
             if (thumbnailReady || unavailable) {
               thumbnailJob = null;
@@ -491,14 +526,18 @@
             }, 10000);
             finishThumbnail = () => {
               clearTimeout(timeout);
-              thumbnailJob = null;
+              if (!job.parked) thumbnailJob = null;
+              job.extracting = false;
               job.cancel = null;
               finishThumbnail = null;
               resolve();
+              scheduleBuffering(0);
             };
             job.cancel = () => {
-              releaseSource(true);
-              prepareThumbnail(job.priority);
+              job.parked = true;
+              finishThumbnail?.();
+              if (!retainedBuffers.has(player)) releaseSource(true);
+              thumbnailQueue.push(job);
             };
             if (video.readyState >= video.HAVE_CURRENT_DATA) showFirstFrame();
             else if (!player.buffering) attachSource();
@@ -578,8 +617,19 @@
       volumeButton.replaceChildren(icon(video.muted ? "muted" : "volume"));
     }
     function updateLoading(loading) {
+      clearTimeout(loadingTimer);
+      if (playbackBlocked && !loading) {
+        loadingHint.textContent = "Chưa thể phát. Bấm video để thử lại.";
+        loadingHint.hidden = false;
+        frame.classList.remove("is-buffering");
+        return;
+      }
       loadingHint.hidden = !loading;
+      loadingHint.textContent = "Đang tải video…";
       frame.classList.toggle("is-buffering", loading);
+      if (loading) loadingTimer = setTimeout(() => {
+        loadingHint.textContent = "Mạng chậm, video vẫn đang được tải…";
+      }, 6000);
     }
     function updatePlayControl() {
       const action = video.paused ? "Tiếp tục" : "Tạm dừng";
@@ -611,6 +661,7 @@
       if (unload && thumbnailReady) frame.classList.remove("has-frame");
       if (unload) bar.style.transform = "scaleX(0)";
       if (unload) {
+        playbackBlocked = false;
         seek.hidden = time.hidden = true;
         frame.classList.remove("has-manual-playback");
       }
@@ -631,18 +682,20 @@
       if (
         isPreview &&
         (!canPreview() || !frame.matches(":hover") ||
-          frame.closest(".is-dragging") || activePlayer?.isManualPlayback())
+          frame.closest(".is-dragging") || !policy().preview || activePlayer?.isManualPlayback())
       ) return;
       if (activePlayer !== player) stopPlayback();
       activePlayer = player;
       hoverArmed = false;
       previewing = isPreview;
+      playbackBlocked = false;
       frame.classList.toggle("has-manual-playback", !isPreview);
       seek.hidden = time.hidden = isPreview;
       video.loop = isPreview || isIntro;
       video.muted = !withSound;
       clearTimeout(bufferTimeout);
       player.buffering = false;
+      backgroundReady = true;
       attachSource("auto");
       if (restart && video.currentTime !== 0) {
         video.currentTime = 0;
@@ -653,7 +706,13 @@
       video.play().catch(() => {
         if (current !== attempt) return;
         if (video.error) showUnavailable();
-        else stop();
+        else if (isPreview) stop();
+        else {
+          stop(false);
+          playbackBlocked = true;
+          loadingHint.textContent = "Chưa thể phát. Bấm video để thử lại.";
+          loadingHint.hidden = false;
+        }
       });
       for (const job of runningThumbnails) {
         if (job.player !== player) job.cancel?.();
@@ -708,6 +767,7 @@
       retryButton.hidden = true;
       message.textContent = "Đang chuẩn bị video";
       onSelect?.();
+      hit.focus({ preventScroll: true });
       playVideo(true, false, true);
     });
     seek.addEventListener("input", () => {
@@ -819,6 +879,7 @@
   }
   class Carousel {
     constructor(root, items, format) {
+      carousels.push(this);
       this.viewport = root.querySelector(".carousel-viewport");
       this.track = root.querySelector(".carousel-track");
       this.announcement = root.querySelector(".carousel-announcement");
@@ -861,8 +922,14 @@
         }, { rootMargin: "700px 0px" });
         observer.observe(root);
       }
+      this.geometryFrame = 0;
       if ("ResizeObserver" in window) {
-        new ResizeObserver(() => this.measure()).observe(this.track);
+        new ResizeObserver(() => {
+          if (!this.geometryFrame) this.geometryFrame = requestAnimationFrame(() => {
+            this.geometryFrame = 0;
+            this.measure();
+          });
+        }).observe(this.track);
       } else {
         window.addEventListener("resize", () => this.measure());
       }
@@ -870,6 +937,7 @@
 
       root.querySelector(".carousel-prev").addEventListener("click", () => this.move(-1));
       root.querySelector(".carousel-next").addEventListener("click", () => this.move(1));
+      root.querySelectorAll(".carousel-prev, .carousel-next").forEach((button) => { button.disabled = false; });
       this.viewport.addEventListener("keydown", (event) => {
         if (event.target.closest("input, textarea, select")) return;
         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
@@ -892,6 +960,15 @@
           event.stopImmediatePropagation();
         }
       }, true);
+    }
+    suspend() {
+      cancelAnimationFrame(this.motionFrame);
+      cancelAnimationFrame(this.dragFrame);
+      cancelAnimationFrame(this.geometryFrame);
+      this.motionFrame = this.dragFrame = this.geometryFrame = 0;
+      this.drag = null;
+      this.viewport.classList.remove("is-moving", "is-dragging");
+      if (this.cards?.length) { this.target = this.index; this.render(this.index); }
     }
     distance(index, center) {
       const count = this.cards.length;
@@ -955,6 +1032,8 @@
         const offset = this.distance(i, index);
         node.dataset.slot = caption.dataset.slot = String(offset);
         node.inert = Math.abs(offset) > 2;
+        node.setAttribute("role", "group");
+        node.setAttribute("aria-label", `${i + 1}/${this.cards.length} · ${this.items[i].title || "Video"}`);
         player.hit.tabIndex = offset === 0 ? 0 : -1;
       }
       this.warmThumbnails();
@@ -1393,6 +1472,7 @@
     });
   }
   function navigation() {
+    if (!("IntersectionObserver" in window)) return;
     const links = [...document.querySelectorAll(".nav-link")];
     const o = new IntersectionObserver(
       (entries) => {
@@ -1446,6 +1526,7 @@
       }
     });
     matchMedia("(min-width: 901px)").addEventListener("change", closeMenu);
+    button.disabled = false;
   }
   function compactAbout() {
     const text = document.getElementById("about-text");
@@ -1500,18 +1581,44 @@
   compactAbout();
   reveal();
   reduced.addEventListener("change", () => {
-    if (reduced.matches)
+    if (reduced.matches) {
       document.querySelectorAll(".will-reveal").forEach((node) => node.classList.add("is-visible"));
+      carousels.forEach((carousel) => carousel.suspend());
+    }
   });
   navigation();
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden && !activePlayer?.expanded()) stopPlayback();
-    if (!document.hidden) loadThumbnails();
+  page.dataset.appReady = "true";
+  function suspendWork() {
+    stopPlayback();
+    if (dialog.open) dialog.close();
+    for (const job of runningThumbnails) job.cancel?.();
+    carousels.forEach((carousel) => carousel.suspend());
     scheduleBuffering(0);
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) suspendWork();
+    else { scheduleBuffering(0); loadThumbnails(); }
   });
-  window.addEventListener("scroll", () => scheduleBuffering(120), { passive: true });
-  navigator.connection?.addEventListener("change", () => scheduleBuffering(0));
+  window.addEventListener("pagehide", suspendWork);
+  window.addEventListener("pageshow", () => scheduleBuffering(0));
+  window.addEventListener("scroll", () => {
+    if (!playerObserver && activePlayer && !activePlayer.expanded()) {
+      const rect = activePlayer.frame.getBoundingClientRect();
+      if (rect.bottom < 0 || rect.top > innerHeight) stopPlayback();
+    }
+    scheduleBuffering(120);
+  }, { passive: true });
+  window.addEventListener("resize", () => scheduleBuffering(120), { passive: true });
+  const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  connection?.addEventListener("change", () => scheduleBuffering(0));
   window.addEventListener("blur", () => {
-    if (!activePlayer?.expanded()) stopPlayback();
+    if (activePlayer && !activePlayer.isManualPlayback() && !activePlayer.expanded()) stopPlayback();
   });
+  function startBackground() {
+    const begin = () => { backgroundReady = true; bufferVideos(); loadThumbnails(); };
+    if ("requestIdleCallback" in window) requestIdleCallback(begin, { timeout: 1500 });
+    else setTimeout(begin, 200);
+  }
+  if (document.readyState === "complete") startBackground();
+  else window.addEventListener("load", startBackground, { once: true });
 })();
